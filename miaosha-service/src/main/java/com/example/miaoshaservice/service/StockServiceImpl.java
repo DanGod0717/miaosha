@@ -4,53 +4,42 @@ import com.example.miaoshadao.dao.Stock;
 import com.example.miaoshadao.mapper.StockMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
-import javax.swing.plaf.synth.SynthOptionPaneUI;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class StockServiceImpl implements StockService {
     private static final Logger LOGGER = LoggerFactory.getLogger(StockServiceImpl.class);
 
-    @Autowired
-    private StockMapper stockMapper;
-    @Autowired
-    private StringRedisTemplate stringRedisTemplate;
+    private final StockMapper stockMapper;
+    private final StringRedisTemplate stringRedisTemplate;
 
-    private static final String LUA = "if redis.call('exists', KEYS[2]) == 1 then return -1 end "
-            + "local stock = tonumber(redis.call('get', KEYS[1]) or '0') "
-            + "local num = tonumber(ARGV[1]) "
-            + "if stock < num then redis.call('set', KEYS[2], 1) return 0 end "
-            + "redis.call('decrby', KEYS[1], num) return 1";
-    // 预扣库存
-    @Override
-    public int preDeductStock(int sid,int num){
-        // 原子性
-        DefaultRedisScript<Long> redisScript = new DefaultRedisScript<>();
-        redisScript.setScriptText(LUA);
-        redisScript.setResultType(Long.class);
-
-        String stockKey = "stock_" + sid;
-        String soldOutKey = "sold_out_" + sid;
-        String val = stringRedisTemplate.opsForValue().get(stockKey);
-        LOGGER.info("预扣库存前，当前库存 stockKey=[{}], val=[{}]", stockKey, val);
-        Long res = stringRedisTemplate.execute(redisScript, Arrays.asList(stockKey, soldOutKey), String.valueOf(num));
-        val = stringRedisTemplate.opsForValue().get(stockKey);
-        LOGGER.info("预扣库存后 stockKey=[{}], val=[{}]", stockKey, val);
-        return res == null ? -2 : res.intValue(); // -2 表示未知错误
+    public StockServiceImpl(StockMapper stockMapper, StringRedisTemplate stringRedisTemplate) {
+        this.stockMapper = stockMapper;
+        this.stringRedisTemplate = stringRedisTemplate;
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class, propagation = Propagation.REQUIRED)
     public int updateStockCount(int sid,int count,int opt) {
+        String maintenanceKey = "stock:maintenance:" + sid;
+        Boolean locked = stringRedisTemplate.opsForValue().setIfAbsent(maintenanceKey, "1", 30, TimeUnit.SECONDS);
+        if (!Boolean.TRUE.equals(locked)) {
+            throw new IllegalStateException("库存正在调整，请稍后重试");
+        }
+        Long pending = stringRedisTemplate.opsForSet().size("order:pending");
+        if (pending != null && pending > 0) {
+            stringRedisTemplate.delete(maintenanceKey);
+            throw new IllegalStateException("存在待处理订单，暂时不能调整库存");
+        }
+
         Stock stock = getStockByIdPes(sid);
         if(stock == null){
             throw new RuntimeException("商品不存在");
@@ -70,14 +59,24 @@ public class StockServiceImpl implements StockService {
             throw new RuntimeException("库存小于售卖量，无法修改库存");
         }
         stockMapper.updateByPrimaryKeySelective(stock);
-        if (stockCount -stock.getSale()> 0) {
-            stringRedisTemplate.delete("sold_out_" + sid);
-        }else if(stockCount -stock.getSale() == 0){
-            stringRedisTemplate.opsForValue().set("sold_out_" + sid,"1");
-        }
+        final int available = stockCount - stock.getSale();
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                stringRedisTemplate.opsForValue().set("stock_" + sid, String.valueOf(available));
+                if (available > 0) {
+                    stringRedisTemplate.delete("sold_out_" + sid);
+                } else {
+                    stringRedisTemplate.opsForValue().set("sold_out_" + sid, "1");
+                }
+            }
 
-        stringRedisTemplate.opsForValue().set("stock_" + sid, String.valueOf(stockCount-stock.getSale()));
-        return  stockCount - stock.getSale();
+            @Override
+            public void afterCompletion(int status) {
+                stringRedisTemplate.delete(maintenanceKey);
+            }
+        });
+        return available;
     }
 
     @Override

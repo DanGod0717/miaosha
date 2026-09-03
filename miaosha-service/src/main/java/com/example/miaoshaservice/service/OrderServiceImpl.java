@@ -4,14 +4,10 @@ import com.example.miaoshadao.dao.Stock;
 import com.example.miaoshadao.dao.StockOrder;
 import com.example.miaoshadao.dao.User;
 import com.example.miaoshadao.mapper.StockOrderMapper;
-import com.example.miaoshadao.tool.CacheKey;
 import com.example.miaoshadao.tool.SnowflakeIdWorker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.core.annotation.AliasFor;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Service;
@@ -23,6 +19,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.List;
 
 @Service
 public class OrderServiceImpl implements  OrderService{
@@ -30,22 +27,29 @@ public class OrderServiceImpl implements  OrderService{
     private final ScheduledExecutorService scheduler =
             Executors.newSingleThreadScheduledExecutor();
     private static final Logger LOGGER = LoggerFactory.getLogger(OrderServiceImpl.class);
-    @Autowired
-    private StringRedisTemplate stringRedisTemplate;
-    @Autowired
-    private StockService stockService;
-    @Autowired
-    private  StockOrderMapper   orderMapper;
-    @Autowired
-    private UserService userService;
-    // 乐观锁进行售卖
-    @Autowired
-    private SnowflakeIdWorker snowflakeIdWorker;
+    private final StockService stockService;
+    private final StockOrderMapper orderMapper;
+    private final UserService userService;
+    private final SnowflakeIdWorker snowflakeIdWorker;
+    private final KafkaTemplate<String, String> kafkaTemplate;
+    private final RedisTemplate<Object, Object> redisTemplate;
+    private final InventoryReservationService reservationService;
 
-    @Autowired
-    KafkaTemplate<String, String> kafkaTemplate;
-    @Autowired
-    private RedisTemplate<Object, Object> redisTemplate;
+    public OrderServiceImpl(StockService stockService,
+                            StockOrderMapper orderMapper,
+                            UserService userService,
+                            SnowflakeIdWorker snowflakeIdWorker,
+                            KafkaTemplate<String, String> kafkaTemplate,
+                            RedisTemplate<Object, Object> redisTemplate,
+                            InventoryReservationService reservationService) {
+        this.stockService = stockService;
+        this.orderMapper = orderMapper;
+        this.userService = userService;
+        this.snowflakeIdWorker = snowflakeIdWorker;
+        this.kafkaTemplate = kafkaTemplate;
+        this.redisTemplate = redisTemplate;
+        this.reservationService = reservationService;
+    }
 //    @Override
 //    public int createWrongOrder(int sid) {
 //        // 检查库存
@@ -102,29 +106,20 @@ public class OrderServiceImpl implements  OrderService{
         }
         LOGGER.info("商品信息验证成功：[{}]", stock.toString());
 
-        // redis
-        LOGGER.info("Redis开始预扣库存");
-        int res = stockService.preDeductStock(sid,num);
+        long reqId = snowflakeIdWorker.nextId();
+        String payload = buildJson(reqId, sid, num, userId);
+        LOGGER.info("Redis开始原子预留库存, reqId={}", reqId);
+        int res = reservationService.reserve(sid, num, reqId, payload);
         if (res == -2){
-            throw new RuntimeException("未知错误");
+            throw new IllegalStateException("Redis 库存尚未初始化");
+        }else if(res == -3){
+            throw new IllegalStateException("库存正在调整，请稍后重试");
         }else if(res == -1) {
             throw new RuntimeException("商品售罄");
         }else if(res == 0){
             throw new RuntimeException("库存不足");
         }
-        //预扣成功
-        LOGGER.info("Redis预扣库存成功");
-        // 消息队列
-        long reqId = snowflakeIdWorker.nextId();
-        String payload = buildJson(reqId,sid,num,userId);
-        // 写进redis，并且写进消息队列，order订单状体为wait。
-        stringRedisTemplate.opsForValue().set("order:status:" + reqId, "WAIT",10,TimeUnit.MINUTES);
-        // 存 payload，供超时重发使用
-        stringRedisTemplate.opsForValue().set("order:payload:" + reqId, payload);
-        // 加入待处理集合
-        stringRedisTemplate.opsForSet().add("order:pending", String.valueOf(reqId));
-
-        // 发送消息到Kafka，异步处理订单创建
+        LOGGER.info("Redis库存与订单状态原子预留成功, reqId={}", reqId);
         AtomicInteger retry = new AtomicInteger(0);
         int maxRetry = 10;
         sendWithRetry(payload,reqId,sid,num,retry,maxRetry);
@@ -136,7 +131,7 @@ public class OrderServiceImpl implements  OrderService{
         String orderKey = "order:cache:" + reqId;
         StockOrder cached = (StockOrder) redisTemplate.opsForValue().get(orderKey);
         if (cached != null) {
-            if (userId != cached.getUserId()) throw new RuntimeException("没权限访问订单");
+            if (!Integer.valueOf(userId).equals(cached.getUserId())) throw new RuntimeException("无权访问该订单");
             return cached;
         }
 
@@ -144,18 +139,24 @@ public class OrderServiceImpl implements  OrderService{
         if (order == null) {
             throw new RuntimeException("no order found");
         }
-        if(userId!=order.getUserId()){
-            throw new RuntimeException("没权限访问订单");
+        if(!Integer.valueOf(userId).equals(order.getUserId())){
+            throw new RuntimeException("无权访问该订单");
         }
         redisTemplate.opsForValue().set(orderKey, order, 10, TimeUnit.MINUTES);
         return order;
     }
 
-    // 发送消息 如果发送失败重发三次。否则判定该订单失败
+    @Override
+    public List<StockOrder> selectRecentOrders(int limit) {
+        int safeLimit = Math.max(1, Math.min(limit, 100));
+        return orderMapper.selectRecent(safeLimit);
+    }
+
+    // Kafka 发送失败时重试，最终失败由原子补偿脚本回补库存
     private void sendWithRetry(String payload, long reqId, int sid, int num,
                                AtomicInteger retry, int maxRetry) {
         ListenableFuture<SendResult<String, String>> future =
-                kafkaTemplate.send("order_redis", payload);
+                kafkaTemplate.send("order_redis", String.valueOf(reqId), payload);
 
         future.addCallback(
                 result -> LOGGER.info("Kafka send success, reqId={}", reqId),
@@ -171,9 +172,7 @@ public class OrderServiceImpl implements  OrderService{
                         );
                     } else {
                         LOGGER.error("Kafka send failed permanently, reqId={}", reqId, ex);
-                        stringRedisTemplate.opsForValue()
-                                .set("order:status:" + reqId, "FAIL", 2, TimeUnit.DAYS);
-                        back(sid, num);
+                        reservationService.fail(reqId, sid, num);
                     }
                 }
         );
@@ -181,7 +180,7 @@ public class OrderServiceImpl implements  OrderService{
     }
     private Stock checkStockPessimistic(int sid,int num){
         if(num <= 0){
-            throw new IllegalArgumentException("num must be positive");
+            throw new IllegalArgumentException("购买数量必须大于 0");
         }
         Stock stock = stockService.getStockByIdPes(sid);
         if(stock == null){
@@ -216,7 +215,7 @@ public class OrderServiceImpl implements  OrderService{
     //检查售卖和数量，如果相等，说明库存不足
     private Stock checkStock(int sid,int num){
         if(num <= 0){
-            throw new IllegalArgumentException("num must be positive");
+            throw new IllegalArgumentException("购买数量必须大于 0");
         }
         Stock stock = stockService.getStockById(sid);
         if(stock == null){
@@ -232,17 +231,5 @@ public class OrderServiceImpl implements  OrderService{
     private String buildJson(long reqId, int sid, int num, int userId) {
         return "{\"reqId\":" + reqId + ",\"sid\":" + sid + ",\"num\":" + num + ",\"userId\":" + userId + "}";
     }
-
-    private void back(int sid,int num){
-        LOGGER.info("redis预扣库存成功，但db数据库库存不足，回滚redis库存");
-        String stockKey = "stock_"+sid;
-        String soldOutKey = "sold_out_" + sid;
-        stringRedisTemplate.opsForValue().increment(stockKey, num);
-
-        String val = stringRedisTemplate.opsForValue().get(stockKey);
-        LOGGER.info("回滚redis库存后的库存："+val);
-        stringRedisTemplate.delete(soldOutKey);
-    }
-
 
 }

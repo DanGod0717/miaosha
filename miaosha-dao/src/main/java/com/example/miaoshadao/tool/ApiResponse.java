@@ -13,11 +13,14 @@ public class ApiResponse <T>{
     }
 
     public static <T> ApiResponse<T> ok(T data){
-        return new ApiResponse<T>(200, "ok", data);
+        return new ApiResponse<T>(200, "操作成功", data);
     }
 
     public static <T> ApiResponse<T> error(int code ,T data){
         return new ApiResponse<T>(code, "error", data);
+    }
+    public static <T> ApiResponse<T> fail(int code, String message){
+        return new ApiResponse<T>(code, message, null);
     }
     public int getCode() { return code; }
     public String getMessage() { return message; }

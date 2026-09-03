@@ -4,146 +4,96 @@ import com.example.miaoshadao.dao.StockOrder;
 import com.example.miaoshadao.tool.ApiResponse;
 import com.example.miaoshaservice.service.OrderService;
 import com.example.miaoshaservice.service.UserService;
+import com.example.miaoshaweb.dto.CreateOrderRequest;
+import com.example.miaoshaweb.dto.OrderStatusView;
+import com.example.miaoshaweb.dto.RecentOrderView;
 import com.google.common.util.concurrent.RateLimiter;
-import org.checkerframework.checker.units.qual.A;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.stereotype.Controller;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
-@Controller
+import java.util.List;
+import java.util.stream.Collectors;
+
+@RestController
+@RequestMapping("/api/seckill")
 public class OrderController {
-    private static final Logger LOGGER = LoggerFactory.getLogger(OrderController.class);
-    @Autowired
-    private OrderService orderService;
-    @Autowired
-    private UserService userService;
+    private final OrderService orderService;
+    private final UserService userService;
+    private final StringRedisTemplate redisTemplate;
+    private final RateLimiter orderLimiter = RateLimiter.create(100.0);
+    private final RateLimiter queryLimiter = RateLimiter.create(200.0);
 
-
-    private RateLimiter rateLimiter = RateLimiter.create(100.0); // 每秒允许10个请求
-
-    private RateLimiter orderStatusLimiter = RateLimiter.create(100.0); // 每秒允许10个请求
-    @Autowired
-    private RedisTemplate<Object, Object> redisTemplate;
-
-    // 没有乐观锁
-//    @RequestMapping("/createWrongOrder/{sid}")
-//
-//    public ApiResponse<Integer> createWrongOrder(@PathVariable int sid){
-//
-//        LOGGER.info("购买物品编号sid=[{}]",sid);
-//        int id = 0;
-//        try{
-//            id = orderService.createWrongOrder(sid);
-//            LOGGER.info("创建订单id: [{}]", id);
-//        }catch (Exception e){
-//            LOGGER.error("创建订单失败", e);
-//        }
-//        return ApiResponse.ok(id);
-//    }
-    //乐观锁
-    @RequestMapping("/createOptimisticOrder/{sid}")
-    @ResponseBody
-    public ApiResponse<?> createOptimisticOrder(@PathVariable int sid,
-                                        @RequestParam("num") int num){
-        //阻塞式获取令牌
-        LOGGER.info("阻塞式获取令牌");
-        rateLimiter.acquire();
-
-
-        LOGGER.info("乐观锁：购买物品编号sid=[{}],购买数量 num=[{}]",sid,num);
-        int id = 0;
-        try{
-            id = orderService.createOptimisticOrder(sid,num);
-            LOGGER.info("乐观锁：创建订单id: [{}]", id);
-        }catch (Exception e){
-            LOGGER.error("创建订单失败", e);
-        }
-        return ApiResponse.ok(id);
+    public OrderController(OrderService orderService,
+                           UserService userService,
+                           StringRedisTemplate redisTemplate) {
+        this.orderService = orderService;
+        this.userService = userService;
+        this.redisTemplate = redisTemplate;
     }
-    //悲观锁
-    @RequestMapping("/createPessimisticOrder/{sid}")
-    public ApiResponse<?> createPessimisticOrder(@PathVariable int sid,
-                                                @RequestParam("num") int num){
-        //阻塞式获取令牌
-        LOGGER.info("阻塞式获取令牌");
-        rateLimiter.acquire();
 
-        LOGGER.info("悲观锁：购买物品编号sid=[{}],购买数量 num=[{}]",sid,num);
-        int id = 0;
-        try{
-            id = orderService.createPessimisticOrder(sid,num);
-            LOGGER.info("悲观锁：创建订单id: [{}]", id);
-        }catch (Exception e){
-            LOGGER.error("创建订单失败", e);
-        }
-        return ApiResponse.ok(id);
+    @PostMapping("/tokens")
+    public ApiResponse<String> createToken(@RequestParam Integer sid,
+                                           @RequestParam Integer userId) throws Exception {
+        return ApiResponse.ok(userService.getVerifyHash(sid, userId));
     }
-    // redis + kafka + 消息队列 + 预扣库存 + 异步下单 + 乐观锁 + salt加盐
-    @RequestMapping("/redisMg/{sid}")
-    @ResponseBody
-    public ApiResponse<?> createOrderByRedisMg(@PathVariable Integer sid,
-                                               @RequestParam(value = "num") Integer num,
-                                               @RequestParam(value = "userId") Integer userId,
-                                               @RequestParam(value = "verifyHash") String verifyHash) {
-        //阻塞式获取令牌
-        LOGGER.info("阻塞式获取令牌");
-        rateLimiter.acquire();
 
-        LOGGER.info("预扣库存+消息队列：购买物品编号sid=[{}],购买数量 num=[{}]", sid, num);
-        long id = 0;
+    @PostMapping("/orders")
+    public ApiResponse<String> createOrder(@RequestBody CreateOrderRequest request) throws Exception {
+        validate(request);
+        if (!orderLimiter.tryAcquire()) {
+            throw new IllegalStateException("请求过于频繁，请稍后重试");
+        }
+        userService.addUserCount(request.getUserId());
+        if (userService.getUserIsBanned(request.getUserId())) {
+            throw new IllegalStateException("该用户请求次数已超过限制");
+        }
+        long requestId = orderService.createOrderByRedisMg(
+                request.getSid(), request.getNum(), request.getUserId(), request.getVerifyHash());
+        return ApiResponse.ok(String.valueOf(requestId));
+    }
+
+    @GetMapping("/orders/recent")
+    public ApiResponse<List<RecentOrderView>> getRecentOrders(
+            @RequestParam(defaultValue = "30") int limit) {
+        List<RecentOrderView> orders = orderService.selectRecentOrders(limit).stream()
+                .map(RecentOrderView::new)
+                .collect(Collectors.toList());
+        return ApiResponse.ok(orders);
+    }
+
+    @GetMapping("/orders/{requestId}")
+    public ApiResponse<OrderStatusView> getOrderStatus(@PathVariable Long requestId,
+                                                       @RequestParam Integer userId) {
+        if (!queryLimiter.tryAcquire()) {
+            throw new IllegalStateException("查询过于频繁，请稍后重试");
+        }
         try {
-            int count = userService.addUserCount(userId);
-            LOGGER.info("用户截至该次的访问次数为: [{}]", count);
-            boolean isBanned = userService.getUserIsBanned(userId);
-            if (isBanned) {
-                LOGGER.error("购买失败，超过频率限制");
-                return ApiResponse.error(400,"购买失败，超过频率限制");
+            StockOrder order = orderService.selectOrder(requestId, userId);
+            return ApiResponse.ok(new OrderStatusView("SUCCESS", String.valueOf(requestId), order));
+        } catch (RuntimeException exception) {
+            String status = redisTemplate.opsForValue().get("order:status:" + requestId);
+            if (status == null) {
+                throw new IllegalArgumentException("订单不存在或状态已过期");
             }
-            id = orderService.createOrderByRedisMg(sid, num,userId,verifyHash);
-            LOGGER.info("预扣库存+消息队列：创建订单id: [{}]", id);
-            return ApiResponse.ok(id);
-        } catch (Exception e) {
-            LOGGER.error("创建订单失败", e);
-            return ApiResponse.error(400,"hash值与Redis中不符合");
-        }
-
-    }
-    // 请求接口 先获取salt，才可以进入秒杀
-    @GetMapping("/getVerifyHash")
-    @ResponseBody
-    public String getVerifyHash(@RequestParam(value = "sid") Integer sid,
-                                @RequestParam(value = "userId") Integer userId) {
-        String hash;
-        try {
-            hash = userService.getVerifyHash(sid, userId);
-        } catch (Exception e) {
-            LOGGER.error("获取验证hash失败，原因：[{}]", e.getMessage());
-            return "获取验证hash失败";
-        }
-        return String.format("请求抢购验证hash值为：%s", hash);
-    }
-    // 结果查询接口
-    @GetMapping("/getOrderStatus/{sid}")
-    @ResponseBody
-    public ApiResponse<?> getOrderStatus(@PathVariable Integer sid,
-                                                @RequestParam(value = "reqId") Long reqId,
-                                               @RequestParam(value = "userId") Integer userId){
-        LOGGER.info("用户 {} 查询订单 {} 状态",userId,sid);
-        orderStatusLimiter.acquire();
-        try{
-            StockOrder order = orderService.selectOrder(reqId,userId);
-            LOGGER.info("查询成功订单信息=[{}]",order);
-            return ApiResponse.ok(order);
-        }catch (Exception e){
-            LOGGER.error("订单未创建成功，查询目前状态", e);
-            String status = redisTemplate.opsForValue().get("order:status:" + reqId).toString();
-            return ApiResponse.error(400,status);
+            return ApiResponse.ok(new OrderStatusView(status, String.valueOf(requestId), null));
         }
     }
 
-
+    private void validate(CreateOrderRequest request) {
+        if (request.getSid() == null || request.getUserId() == null) {
+            throw new IllegalArgumentException("商品和用户不能为空");
+        }
+        if (request.getNum() == null || request.getNum() <= 0) {
+            throw new IllegalArgumentException("购买数量必须大于 0");
+        }
+        if (request.getVerifyHash() == null || request.getVerifyHash().isEmpty()) {
+            throw new IllegalArgumentException("请先获取抢购凭证");
+        }
+    }
 }

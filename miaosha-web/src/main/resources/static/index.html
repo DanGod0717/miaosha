@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="基于 Redis 预扣库存与 Kafka 异步落库的秒杀系统演示台">
+    <title>FlashLab · 秒杀系统演示台</title>
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="ambient ambient-a"></div>
+<div class="ambient ambient-b"></div>
+<header class="topbar">
+    <a class="brand" href="/" aria-label="FlashLab 首页">
+        <span class="brand-mark">FL</span>
+        <span><strong>FlashLab</strong><small>SECKILL CONSOLE</small></span>
+    </a>
+    <div class="system-state" id="systemState"><span class="pulse"></span>服务连接中</div>
+</header>
+
+<main>
+    <section class="intro">
+        <div>
+            <p class="eyebrow">HIGH CONCURRENCY LAB / 01</p>
+            <h1>高并发秒杀，<br><em>现在就开始。</em></h1>
+            <p class="lead">选择购买数量并发起请求，页面会实时更新库存和订单结果。</p>
+        </div>
+        <div class="clock-card">
+            <span>LOCAL TIME</span>
+            <strong id="clock">--:--:--</strong>
+            <small>Asia / Shanghai</small>
+        </div>
+    </section>
+
+    <section class="workspace">
+        <article class="product-panel panel">
+            <div class="panel-head">
+                <div><span class="label">LIVE INVENTORY</span><h2 id="productName">正在加载商品</h2></div>
+                <button class="icon-button" id="refreshButton" type="button" aria-label="刷新库存">↻</button>
+            </div>
+            <div class="inventory-display">
+                <div class="stock-number"><strong id="availableStock">—</strong><span>件可售</span></div>
+                <div class="stock-meta">
+                    <div><span>总库存</span><b id="totalStock">—</b></div>
+                    <div><span>已售出</span><b id="soldStock">—</b></div>
+                    <div><span>版本号</span><b id="stockVersion">—</b></div>
+                </div>
+            </div>
+            <div class="progress-track"><span id="stockProgress"></span></div>
+            <div class="inventory-actions">
+                <span>库存调试</span>
+                <div>
+                    <button class="mini-button" data-stock-operation="-1" type="button">− 10</button>
+                    <button class="mini-button" data-stock-operation="1" type="button">＋ 10</button>
+                </div>
+            </div>
+        </article>
+
+        <article class="action-panel panel">
+            <div class="panel-head">
+                <div><span class="label">REQUEST BUILDER</span><h2>发起秒杀请求</h2></div>
+                <span class="tag">演示模式</span>
+            </div>
+            <form id="seckillForm">
+                <label>用户 ID<input id="userId" name="userId" type="number" min="1" value="1" required></label>
+                <label>购买数量
+                    <div class="stepper"><button type="button" id="minusButton">−</button><input id="quantity" name="quantity" type="number" min="1" max="99" value="1" required><button type="button" id="plusButton">＋</button></div>
+                </label>
+                <button class="primary-button" id="seckillButton" type="submit"><span>立即抢购</span><small>自动获取 60 秒安全凭证</small></button>
+            </form>
+            <p class="form-note">每位用户每小时最多尝试 5 次。并发测试可使用用户 ID 2～20。</p>
+        </article>
+    </section>
+
+    <section class="event-section">
+        <article class="event-panel panel">
+            <div class="section-title"><div><span class="label">LIVE ORDERS</span><h2>全部用户抢购记录</h2></div><button class="text-button" id="refreshOrders" type="button">立即刷新</button></div>
+            <p class="stream-note">每 2 秒自动更新，显示所有用户最近成功写入数据库的订单。</p>
+            <ol class="event-list" id="eventList"><li class="empty-event">正在读取订单记录…</li></ol>
+        </article>
+    </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

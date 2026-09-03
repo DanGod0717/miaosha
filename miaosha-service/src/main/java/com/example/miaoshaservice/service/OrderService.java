@@ -2,6 +2,8 @@ package com.example.miaoshaservice.service;
 
 import com.example.miaoshadao.dao.StockOrder;
 
+import java.util.List;
+
 public interface OrderService {
 //    /**
 //     * 创建错误订单
@@ -19,4 +21,6 @@ public interface OrderService {
     public long createOrderByRedisMg(int sid, int num, int userId, String verifyHash) throws Exception;
 
     public StockOrder selectOrder(long reqId,int userId);
+
+    List<StockOrder> selectRecentOrders(int limit);
 }

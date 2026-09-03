@@ -34,6 +34,5 @@ public interface StockMapper {
     List<Stock> selectAll();
     // 乐观锁改变库存
     int updateSaleWithLimit(@Param("id") Integer id,
-                            @Param("num") Integer num,
-                            @Param("version") Integer version);
+                            @Param("num") Integer num);
 }

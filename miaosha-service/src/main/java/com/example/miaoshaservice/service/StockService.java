@@ -14,8 +14,6 @@ public interface StockService {
     int updateStockByPessimistic(Stock stock, int num);
 
 
-    int preDeductStock(int sid, int num);
-
     int updateStockCount(int sid,int count,int opt);
 
     List<Stock> getListStock();

@@ -6,12 +6,11 @@ import com.example.miaoshadao.mapper.UserMapper;
 import com.example.miaoshadao.tool.CacheKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.util.DigestUtils;
-
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -19,18 +18,24 @@ import java.util.concurrent.TimeUnit;
 public class UserServiceImpl implements UserService {
     private static final Logger LOGGER = LoggerFactory.getLogger(UserServiceImpl.class);
     private static final Integer ALLOW_COUNT = 10;
-    @Autowired
-    private UserMapper userMapper;
-    @Autowired
-    private StockService stockService;
-    @Autowired
-    private StringRedisTemplate stringRedisTemplate;
+    private final UserMapper userMapper;
+    private final StockService stockService;
+    private final StringRedisTemplate stringRedisTemplate;
+    private final String seckillHashSecret;
+
+    public UserServiceImpl(UserMapper userMapper,
+                           StockService stockService,
+                           StringRedisTemplate stringRedisTemplate,
+                           @Value("${seckill.hash.secret}") String seckillHashSecret) {
+        this.userMapper = userMapper;
+        this.stockService = stockService;
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.seckillHashSecret = seckillHashSecret;
+    }
     @Override
     public User getUserById(Integer id) {
         return userMapper.selectByPrimaryKey(id);
     }
-    @Value("${seckill.hash.secret}")
-    String seckillHashSecret;
     @Override
     public String getVerifyHash(Integer sid, Integer userId) throws Exception {
         LOGGER.info("自行检查是否在抢购时间内");
@@ -56,6 +61,9 @@ public class UserServiceImpl implements UserService {
 
     @Override
     public boolean parseHash(int sid, int userId, String verifyHash) {
+        if (verifyHash == null || verifyHash.isEmpty()) {
+            return false;
+        }
         String hashKey = "Salt_" + sid + "_" + userId;
         String hashValue = stringRedisTemplate.opsForValue().get(hashKey);
         if (hashValue == null) {
@@ -77,7 +85,8 @@ public class UserServiceImpl implements UserService {
         // 验证hash是否正确
         String data = sid + ":" + userId + ":" + nonce + ":" + timestamp;
         String expectedSign = hmacSha256Hex(seckillHashSecret, data);
-        return expectedSign.equals(sign);
+        return MessageDigest.isEqual(hashValue.getBytes(StandardCharsets.UTF_8), verifyHash.getBytes(StandardCharsets.UTF_8))
+                && MessageDigest.isEqual(expectedSign.getBytes(StandardCharsets.UTF_8), sign.getBytes(StandardCharsets.UTF_8));
     }
 
     // 生成hash
@@ -98,16 +107,11 @@ public class UserServiceImpl implements UserService {
     @Override
     public int addUserCount(Integer userId) {
         String limitKey = CacheKey.LIMIT_KEY.getKey() + "_" + userId;
-        String limitValue = stringRedisTemplate.opsForValue().get(limitKey);
-        int limit = -1;
-        if(limitValue == null) {
-            stringRedisTemplate.opsForValue().set(limitKey, "1", 3600, TimeUnit.SECONDS);
-        }else {
-            limit = Integer.parseInt(limitValue) + 1;
-            stringRedisTemplate.opsForValue().set(limitKey, String.valueOf(limit), 3600, TimeUnit.SECONDS);
+        Long count = stringRedisTemplate.opsForValue().increment(limitKey);
+        if (count != null && count == 1L) {
+            stringRedisTemplate.expire(limitKey, 1, TimeUnit.HOURS);
         }
-
-        return limit;
+        return count == null ? 0 : count.intValue();
     }
 
     @Override

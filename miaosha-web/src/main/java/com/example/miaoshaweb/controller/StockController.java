@@ -1,44 +1,47 @@
 package com.example.miaoshaweb.controller;
 
-
 import com.example.miaoshadao.dao.Stock;
-import com.example.miaoshadao.dao.StockOrder;
 import com.example.miaoshadao.tool.ApiResponse;
 import com.example.miaoshaservice.service.StockService;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.stereotype.Controller;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.ResponseBody;
+import org.springframework.web.bind.annotation.RestController;
 
-import java.io.Serializable;
+import java.util.List;
 
-@Controller("/stock")
+@RestController
+@RequestMapping("/api/stocks")
 public class StockController {
+    private final StockService stockService;
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(StockController.class);
-    @Autowired
-    private StockService stockService;
+    public StockController(StockService stockService) {
+        this.stockService = stockService;
+    }
 
-    @PostMapping("/updateStockCount")
-    @ResponseBody
-    @Transactional
-    public ApiResponse<?> updateStockCount( @RequestParam int sid,
-                                    @RequestParam int count,
-                                    @RequestParam int opt) {
-        LOGGER.info("更新库存");
-        try{
-            int newCount = stockService.updateStockCount(sid,count,opt);
-            LOGGER.info("更新商品后的库存={}",newCount);
-            return ApiResponse.ok(newCount);
-        }catch (Exception e){
-            LOGGER.error("更新商品信息失败", e);
+    @GetMapping
+    public ApiResponse<List<Stock>> list() {
+        return ApiResponse.ok(stockService.getListStock());
+    }
 
-            return ApiResponse.error(400, "更新商品信息失败");
+    @GetMapping("/{sid}")
+    public ApiResponse<Stock> detail(@PathVariable int sid) {
+        Stock stock = stockService.getStockById(sid);
+        if (stock == null) {
+            throw new IllegalArgumentException("商品不存在");
         }
+        return ApiResponse.ok(stock);
+    }
 
+    @PostMapping("/{sid}/inventory")
+    public ApiResponse<Integer> updateInventory(@PathVariable int sid,
+                                                @RequestParam int count,
+                                                @RequestParam int operation) {
+        if (count <= 0) {
+            throw new IllegalArgumentException("调整数量必须大于 0");
+        }
+        return ApiResponse.ok(stockService.updateStockCount(sid, count, operation));
     }
 }

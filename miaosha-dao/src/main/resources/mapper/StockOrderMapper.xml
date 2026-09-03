@@ -24,7 +24,15 @@
   <select id="countByReqId" resultType="int" parameterType="java.lang.Long">
     select count(1)
     from stock_order
-    where req_id = #{reqId}
+    where id = #{reqId}
+  </select>
+
+  <select id="selectRecent" resultMap="BaseResultMap">
+    select
+    <include refid="Base_Column_List" />
+    from stock_order
+    order by create_time desc, id desc
+    limit #{limit}
   </select>
 
 
@@ -34,8 +42,8 @@
   </delete>
   <insert id="insert" parameterType="com.example.miaoshadao.dao.StockOrder" >
     insert into stock_order (id, sid, name, user_id, create_time,num)
-    values (#{id,jdbcType=INTEGER}, #{sid,jdbcType=INTEGER}, #{name,jdbcType=VARCHAR}, 
-      #{createTime,jdbcType=TIMESTAMP},#{num,jdbcType=INTEGER})
+    values (#{id,jdbcType=BIGINT}, #{sid,jdbcType=INTEGER}, #{name,jdbcType=VARCHAR},
+      #{userId,jdbcType=INTEGER}, #{createTime,jdbcType=TIMESTAMP}, #{num,jdbcType=INTEGER})
   </insert>
   <insert id="insertSelective" parameterType="com.example.miaoshadao.dao.StockOrder" >
     insert into stock_order
